@@ -18,19 +18,36 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import Callable, List, Optional, Tuple
-import cv2
-import numpy as np
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 # Ensure project root is in sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from app.coordination.coordinator import ApplicationCoordinator
-from app.recognition.face_adapter import FaceRecognitionAdapter
-from app.storage.csv_storage import CSVEventStorage
-from app.ui.event_overlay import EventStatusOverlay
+if TYPE_CHECKING:
+    from app.coordination.coordinator import ApplicationCoordinator as _ApplicationCoordinator
+    from app.recognition.face_adapter import FaceRecognitionAdapter as _FaceRecognitionAdapter
+
+# Lazy-loaded symbols (kept at module level so unittest.mock.patch targets continue working)
+ApplicationCoordinator = None
+FaceRecognitionAdapter = None
+
+
+def _get_coordinator_cls():
+    global ApplicationCoordinator
+    if ApplicationCoordinator is None:
+        from app.coordination.coordinator import ApplicationCoordinator as _Coord
+        ApplicationCoordinator = _Coord
+    return ApplicationCoordinator
+
+
+def _get_face_adapter_cls():
+    global FaceRecognitionAdapter
+    if FaceRecognitionAdapter is None:
+        from app.recognition.face_adapter import FaceRecognitionAdapter as _FaceAdapter
+        FaceRecognitionAdapter = _FaceAdapter
+    return FaceRecognitionAdapter
 
 
 logger = logging.getLogger("OperatorMenu")
@@ -75,6 +92,8 @@ def open_native_file_picker() -> Optional[str]:
 
 def probe_available_webcams(max_probe: int = 3) -> List[int]:
     """Probe system for available webcam device indices."""
+    import cv2
+
     available = []
     for idx in range(max_probe):
         cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW) if sys.platform == "win32" else cv2.VideoCapture(idx)
@@ -178,7 +197,7 @@ class OperatorMenu:
             print("[ERROR] 'Unknown' is a reserved identity. Returning to menu.\n")
             return False
 
-        adapter = FaceRecognitionAdapter(self.faces_path)
+        adapter = _get_face_adapter_cls()(self.faces_path)
         if not adapter.initialize():
             print("[ERROR] Face recognition model is not available. Ensure models are installed.\n")
             return False
@@ -198,6 +217,7 @@ class OperatorMenu:
         print("       - Press [SPACE] to capture when face box turns GREEN.")
         print("       - Press [Q] or ESC to cancel.\n")
 
+        import cv2
         cap = cv2.VideoCapture(camera_index)
         if not cap.isOpened():
             print(f"[ERROR] Could not open webcam device {camera_index}. Ensure camera is connected.\n")
@@ -300,7 +320,8 @@ class OperatorMenu:
 
         cam_idx = cam_input if cam_input else "0"
 
-        coordinator = ApplicationCoordinator(self.settings_path, self.zones_path)
+        coordinator = _get_coordinator_cls()(self.settings_path, self.zones_path)
+        coordinator.prefer_non_blocking_models = True
         if not coordinator.initialize(source_override=str(cam_idx)):
             print(f"[ERROR] Failed to initialize pipeline for camera {cam_idx}. Returning to menu.\n")
             return
@@ -330,6 +351,7 @@ class OperatorMenu:
         sanitized_url = sanitize_stream_url(stream_url)
         print(f"[INFO] Testing connection to {sanitized_url}...")
 
+        import cv2
         cap = cv2.VideoCapture(stream_url)
         if not cap.isOpened():
             print(f"[ERROR] Connection failed: {sanitized_url}")
@@ -343,7 +365,8 @@ class OperatorMenu:
             return
 
         print(f"[SUCCESS] Stream connection verified. Launching detection pipeline...")
-        coordinator = ApplicationCoordinator(self.settings_path, self.zones_path)
+        coordinator = _get_coordinator_cls()(self.settings_path, self.zones_path)
+        coordinator.prefer_non_blocking_models = True
         if not coordinator.initialize(source_override=stream_url):
             print(f"[ERROR] Failed to initialize CCTV pipeline. Returning to menu.\n")
             return
@@ -378,7 +401,7 @@ class OperatorMenu:
         print(f"\n[INFO] Selected video: {video_path}")
         print("[INFO] Initializing detection pipeline for video processing...")
 
-        coordinator = ApplicationCoordinator(self.settings_path, self.zones_path)
+        coordinator = _get_coordinator_cls()(self.settings_path, self.zones_path)
         if not coordinator.initialize(source_override=str(video_path)):
             print("[ERROR] Failed to initialize pipeline for video file. Returning to menu.\n")
             return
@@ -390,6 +413,8 @@ class OperatorMenu:
     # -------------------------------------------------------------------------
     def view_records_workflow(self) -> None:
         """Read and format recorded events from data/events.csv."""
+        from app.storage.csv_storage import CSVEventStorage
+
         print("\n" + "=" * 65)
         print("          OPTION 5: RECORDED EVENT LOG")
         print("=" * 65)
@@ -431,10 +456,13 @@ class OperatorMenu:
     # -------------------------------------------------------------------------
     def _run_coordinator_stream(
         self,
-        coordinator: ApplicationCoordinator,
+        coordinator: "_ApplicationCoordinator",
         window_title: str = "Waste_dumping_v2 Live Monitor",
     ) -> None:
         """Execute coordinator loop with console logging and optional preview."""
+        import cv2
+        from app.ui.event_overlay import EventStatusOverlay
+
         last_log_time = time.time()
         status_overlay = EventStatusOverlay(display_duration_seconds=12.0)
 
@@ -477,6 +505,16 @@ class OperatorMenu:
 
             # 2. Draw dynamic event status overlay HUD
             status_overlay.draw(frame, new_events=events, tracked_persons=persons, tracked_waste=waste)
+            if not getattr(coordinator, "detectors_ready", True):
+                cv2.putText(
+                    frame,
+                    f"STATUS: {getattr(coordinator, 'model_status', 'MODELS_LOADING')} (Live Preview Active)",
+                    (12, frame.shape[0] - 16),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (0, 255, 255),
+                    2,
+                )
 
             try:
                 cv2.imshow(window_title, frame)

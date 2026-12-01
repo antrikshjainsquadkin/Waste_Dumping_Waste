@@ -6,7 +6,7 @@ matching the operator visual specification:
 - Orange border.
 - Orange bold uppercase event heading (DUMPING ACTIVITY DETECTED).
 - Light-colored metadata text (Person Track, Waste, Status, Identity).
-- Highlighted orange review-status text (REVIEW REQUIRED).
+- Highlighted orange review-status text (CONFIRM).
 - Distinct non-alert representation for BIN_DISPOSAL.
 - Compact neutral monitoring state when no dumping event is active.
 """
@@ -40,7 +40,7 @@ class EventStatusOverlay:
     COLOR_HEADING_IDLE = (120, 220, 140) # Muted Green
     COLOR_LABEL = (185, 190, 195)        # Light Cool Gray for labels
     COLOR_VALUE = (245, 245, 245)        # Off-White for values
-    COLOR_STATUS_ALERT = (0, 140, 255)   # Orange for REVIEW REQUIRED
+    COLOR_STATUS_ALERT = (0, 0, 255)     # RED for CONFIRM
     COLOR_STATUS_BIN = (0, 220, 130)     # Green for COMPLIANT / IN BIN
 
     def __init__(
@@ -152,7 +152,7 @@ class EventStatusOverlay:
             heading = "DUMPING ACTIVITY DETECTED"
             border_color = self.COLOR_BORDER_ALERT
             heading_color = self.COLOR_HEADING_ALERT
-            status_text = "REVIEW REQUIRED"
+            status_text = "Confirm"
             status_color = self.COLOR_STATUS_ALERT
 
         # 2. Format Person Track field
@@ -251,7 +251,7 @@ class EventStatusOverlay:
             (lw, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.50, 1)
 
             # Draw value (bold if alert status)
-            val_weight = 2 if val_col == status_color and status_text == "REVIEW REQUIRED" else 1
+            val_weight = 2 if val_col == status_color and status_text == "CONFIRM" else 1
             cv2.putText(
                 frame,
                 val,

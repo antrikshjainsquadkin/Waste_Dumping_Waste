@@ -9,16 +9,15 @@ import os
 from pathlib import Path
 import stat
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-try:
-    import insightface
+if TYPE_CHECKING:
     from insightface.app import FaceAnalysis
-    HAS_INSIGHTFACE = True
-except ImportError:
-    HAS_INSIGHTFACE = False
+
+FaceAnalysis = None  # Lazy-loaded in initialize() to keep startup fast
+HAS_INSIGHTFACE: Optional[bool] = None
 
 from app.common_types import ConfirmedLitterEvent, RecognitionStatus
 
@@ -55,11 +54,22 @@ class FaceRecognitionAdapter:
 
     def initialize(self) -> bool:
         """Initialize InsightFace analysis model and load enrolled identities."""
+        global FaceAnalysis, HAS_INSIGHTFACE
         self._load_registry()
 
-        if not HAS_INSIGHTFACE:
+        if HAS_INSIGHTFACE is False:
             logger.warning("insightface package is not installed. Face recognition disabled.")
             return False
+
+        if FaceAnalysis is None:
+            try:
+                from insightface.app import FaceAnalysis as _FaceAnalysis
+                FaceAnalysis = _FaceAnalysis
+                HAS_INSIGHTFACE = True
+            except ImportError:
+                HAS_INSIGHTFACE = False
+                logger.warning("insightface package is not installed. Face recognition disabled.")
+                return False
 
         try:
             logger.info("Initializing InsightFace with model '%s' on CPU...", self.model_name)

@@ -71,7 +71,14 @@ class WasteTrajectoryTracker:
         self.prev_timestamp: Optional[float] = None
         self.stationary_anchor_pos: Optional[Tuple[float, float]] = None
         self.is_rolling = False
+        self.consecutive_motion_frames = 0
+        self.retrospective_checked = False
+        self.release_confirmed = False
+        self.last_held_bbox: Optional[BoundingBox] = None
+        self.last_held_timestamp: Optional[float] = None
+        self.last_rejection_reason: Optional[str] = None
         self.event_emitted = False
+        self.bin_body_deferred_frames = 0
 
     def update_interaction(
         self,
@@ -140,6 +147,8 @@ class WasteTrajectoryTracker:
                 self.person_held_frames[pid] = self.person_held_frames.get(pid, 0) + 1
                 self.person_scores[pid] = self.person_scores.get(pid, 0.0) + 3.0
                 self.last_associated_person = pid
+                self.last_held_bbox = self.current_bbox
+                self.last_held_timestamp = timestamp
             elif dist <= max_dist:
                 self.person_prox_frames[pid] = self.person_prox_frames.get(pid, 0) + 1
                 self.person_scores[pid] = self.person_scores.get(pid, 0.0) + 0.5
@@ -167,6 +176,7 @@ class PersonWasteAssociationEngine:
         stationary_duration_seconds: float = 3.0,
         event_cooldown_seconds: float = 4.0,
         ambiguity_margin_px: float = 35.0,
+        emit_bin_disposal: bool = True,
     ) -> None:
         self.zones = zone_manager
         self.holding_max_dist = float(holding_max_distance_px)
@@ -176,6 +186,7 @@ class PersonWasteAssociationEngine:
         self.stationary_duration = float(stationary_duration_seconds)
         self.cooldown_sec = float(event_cooldown_seconds)
         self.ambiguity_margin = float(ambiguity_margin_px)
+        self.emit_bin_disposal = bool(emit_bin_disposal)
 
         self._track_states: Dict[str, WasteTrajectoryTracker] = {}
         self._confirmed_events: List[ConfirmedLitterEvent] = []
@@ -251,8 +262,8 @@ class PersonWasteAssociationEngine:
             if traj.event_emitted:
                 continue
 
-            # 2. Check for Receptacle Entry & Ambient Receptacle Waste
-            matching_bin = self.zones.find_matching_bin(w.bbox, frame_w, frame_h)
+            # 2. Check for Receptacle Entry & Ambient Receptacle Waste (only when bin disposal is enabled)
+            matching_bin = self.zones.find_matching_bin(w.bbox, frame_w, frame_h) if self.emit_bin_disposal else None
             if matching_bin is not None:
                 # Check if this physical waste matches an active PRESENT deposit in this receptacle
                 matching_deposit = None
@@ -309,6 +320,23 @@ class PersonWasteAssociationEngine:
                     )
                     continue
 
+                # Guard against human-body false positives (e.g. forearm/sleeve tracks) in bin zones:
+                # 1. Defer low-confidence (< 0.30) detections still inside a person's upper/mid body.
+                # 2. If a track has been deferred >= 10 frames while remaining inside a person's body
+                #    without separating, require physical separation (not in_person_body) before confirming.
+                in_person_body = any(
+                    w.bbox.ioa(p.bbox) >= 0.50
+                    and w.bbox.center[1] <= p.bbox.y1 + 0.85 * p.bbox.height
+                    for p in persons
+                )
+                if in_person_body and (w.confidence < 0.30 or traj.bin_body_deferred_frames >= 10):
+                    traj.bin_body_deferred_frames += 1
+                    logger.debug(
+                        "Deferring unseparated BIN_DISPOSAL for %s (conf=%.3f, deferred=%d, inside person body)",
+                        w.track_id, w.confidence, traj.bin_body_deferred_frames
+                    )
+                    continue
+
                 # Genuine Bin Disposal: either entered receptacle from outside or was held/carried by a person
                 event = self._confirm_event(
                     traj=traj,
@@ -337,6 +365,7 @@ class PersonWasteAssociationEngine:
             # 3. Open-Ground Littering State Evaluation
             # Condition 1: Pre-existing litter rejection
             if traj.is_pre_existing_litter:
+                traj.last_rejection_reason = "PRE_EXISTING_LITTER"
                 continue
 
             # Condition 2: Genuine open-ground dumping requires that a person actually held or carried
@@ -345,7 +374,21 @@ class PersonWasteAssociationEngine:
             if not traj.person_held_frames:
                 if traj.initial_unheld_frames >= 2 or traj.ground_contact_timestamp is not None:
                     traj.is_pre_existing_litter = True
+                    traj.last_rejection_reason = "PRE_EXISTING_LITTER"
                     continue
+                traj.last_rejection_reason = "PERSON_ASSOCIATION_UNVERIFIED"
+                continue
+
+            # Condition 3: If currently held in hand (OBJECT_HANDLING), do NOT advance to ground contact
+            # or stationary confirmation; reset any prior unconfirmed release state.
+            if traj.last_held_timestamp == timestamp and traj.person_held_frames:
+                traj.release_confirmed = False
+                traj.ground_contact_timestamp = None
+                traj.stationary_start_timestamp = None
+                traj.stationary_anchor_pos = None
+                traj.state = LitteringState.PERSON_ASSOCIATED
+                traj.last_rejection_reason = "NO_CONFIRMED_RELEASE"
+                continue
 
             # Check if waste entered ground zone
             in_ground, ground_id = self.zones.is_in_ground_zone(w.bbox, frame_w, frame_h)
@@ -353,29 +396,24 @@ class PersonWasteAssociationEngine:
                 # Waste in air or carried
                 if traj.person_held_frames:
                     traj.state = LitteringState.PERSON_ASSOCIATED
+                traj.last_rejection_reason = "GROUND_ZONE_INVALID"
                 continue
 
-            # Waste is in ground zone
-            if traj.ground_contact_timestamp is None:
-                traj.ground_contact_timestamp = timestamp
-                traj.state = LitteringState.GROUND_CONTACT
-                if traj.estimated_release_timestamp is None:
-                    traj.estimated_release_timestamp = max(
-                        traj.first_detected_timestamp, timestamp - 0.5
-                    )
-
-            # Check separation from associated person
+            # Check separation from associated person (OBJECT_RELEASE -> GROUND_CONTACT)
             has_separated = True
             if traj.last_associated_person:
-                # Find person in current frame if visible
                 p_curr = next((p for p in persons if p.track_id == traj.last_associated_person), None)
                 if p_curr:
                     dist = w.bbox.distance_to(p_curr.bbox)
                     py1, py2 = p_curr.bbox.y1, p_curr.bbox.y2
                     ph = p_curr.bbox.height
                     wy = w.bbox.center[1]
+                    moved_down = (
+                        traj.last_held_bbox is not None
+                        and (wy - traj.last_held_bbox.center[1]) >= 25.0
+                    )
                     # If still inside person's holding volume or overlapping, not released yet
-                    if (py1 <= wy <= py1 + 0.85 * ph) and (
+                    if (py1 <= wy <= py1 + 0.85 * ph) and (not moved_down) and (
                         dist < self.holding_max_dist * 0.65
                         or w.bbox.iou(p_curr.bbox) > 0.03
                         or w.bbox.ioa(p_curr.bbox) >= 0.10
@@ -383,8 +421,22 @@ class PersonWasteAssociationEngine:
                         has_separated = False
 
             if not has_separated:
-                # Still in contact with person
+                traj.release_confirmed = False
+                traj.stationary_start_timestamp = None
+                traj.stationary_anchor_pos = None
+                traj.state = LitteringState.PERSON_ASSOCIATED
+                traj.last_rejection_reason = "NO_CONFIRMED_RELEASE"
                 continue
+
+            # Release & separation verified! Now record ground contact
+            traj.release_confirmed = True
+            if traj.ground_contact_timestamp is None:
+                traj.ground_contact_timestamp = timestamp
+                traj.state = LitteringState.GROUND_CONTACT
+                if traj.estimated_release_timestamp is None:
+                    traj.estimated_release_timestamp = max(
+                        traj.first_detected_timestamp, timestamp - 0.5
+                    )
 
             traj.state = LitteringState.RELEASE_SUSPECTED
 
@@ -416,8 +468,16 @@ class PersonWasteAssociationEngine:
                     curr_pos[1] - traj.stationary_anchor_pos[1],
                 )
 
-            # Object is stationary ONLY if BOTH instant speed is low (<25 px/s) AND anchor displacement is small (<25 px)
-            if speed < 25.0 and anchor_disp < 25.0:
+            # Object is stationary if anchor displacement is <45 px and either instant speed <25 px/s,
+            # single-frame step <3.0 px, or it is a single isolated jitter frame (not sustained motion).
+            is_quantization_jitter = step_disp < 3.0 and anchor_disp < 45.0
+            is_moving_step = not (speed < 25.0 or is_quantization_jitter)
+            if is_moving_step:
+                traj.consecutive_motion_frames += 1
+            else:
+                traj.consecutive_motion_frames = 0
+
+            if anchor_disp < 45.0 and (not is_moving_step or traj.consecutive_motion_frames < 4):
                 traj.ground_persistence_frames += 1
                 traj.state = LitteringState.STATIONARY_CONFIRMATION
                 traj.is_rolling = False
@@ -441,6 +501,11 @@ class PersonWasteAssociationEngine:
             )
 
             # Must satisfy full stationary_duration without rolling
+            if traj.is_rolling:
+                traj.last_rejection_reason = "ROLLING_OR_UNSETTLED"
+            elif stationary_time < self.stationary_duration:
+                traj.last_rejection_reason = "STATIONARY_DWELL_INCOMPLETE"
+
             if stationary_time >= self.stationary_duration and not traj.is_rolling:
                 target_zone_id = ground_id or "open_ground_default"
                 # Check if this physical waste deposit matches an active PRESENT deposit in this ground zone
@@ -453,6 +518,7 @@ class PersonWasteAssociationEngine:
                 if is_duplicate_deposit:
                     traj.event_emitted = True
                     traj.state = LitteringState.LITTERING_EVENT_CONFIRMED
+                    traj.last_rejection_reason = "DUPLICATE_EVENT"
                     logger.debug(
                         "Suppressed reacquisition duplicate open ground littering for track %s in zone %s",
                         w.track_id, target_zone_id
@@ -460,6 +526,7 @@ class PersonWasteAssociationEngine:
                     continue
 
                 # Littering confirmed!
+                traj.last_rejection_reason = None
                 event = self._confirm_event(
                     traj=traj,
                     event_type=DisposalEventType.OPEN_GROUND_LITTERING,
@@ -482,6 +549,16 @@ class PersonWasteAssociationEngine:
                     )
                     self._confirmed_deposits.append(dep)
                     emitted_events.append(event)
+
+        # Periodically prune stale dead track states (> 60s unseen) to keep memory bounded
+        if frame_idx % 150 == 0 and self._track_states:
+            stale_ids = [
+                tid
+                for tid, tr in self._track_states.items()
+                if tid not in active_waste_ids and (timestamp - tr.last_observed_timestamp) > 60.0
+            ]
+            for tid in stale_ids:
+                self._track_states.pop(tid, None)
 
         return emitted_events
 
@@ -558,6 +635,17 @@ class PersonWasteAssociationEngine:
             pid: score for pid, score in traj.person_scores.items()
             if traj.person_held_frames.get(pid, 0) >= self.min_holding_frames
         }
+        if (
+            not held_candidates
+            and traj.ground_contact_timestamp is not None
+            and traj.stationary_start_timestamp is not None
+        ):
+            # Low-FPS live fallback: a fast throw may only be sampled in 1 held frame
+            # before ground contact, separation, and 3s stationary confirmation.
+            held_candidates = {
+                pid: score for pid, score in traj.person_scores.items()
+                if traj.person_held_frames.get(pid, 0) >= 1
+            }
 
         if not held_candidates:
             # No person ever held or carried the waste

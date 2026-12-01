@@ -92,22 +92,38 @@ class SingleCategoryTracker:
         # 4. Stage 3: Trajectory continuity for dropped/released objects or recently occluded tracks
         unmatched_high_final = []
         if self.enable_trajectory_reconnection and unmatched_high_dets:
-            lost_track_ids = [tid for tid, lost in self._lost_frames.items() if 0 < lost <= min(20, self.max_lost_frames)]
+            lost_track_ids = [
+                tid
+                for tid, lost in self._lost_frames.items()
+                if lost > 0
+                and tid in self._active_tracks
+                and (
+                    lost <= self.max_lost_frames
+                    or (timestamp - self._active_tracks[tid].last_timestamp) <= 2.5
+                )
+            ]
             candidate_tracks = list(unmatched_tracks) + lost_track_ids
 
             for d_idx in unmatched_high_dets:
                 det = high_dets[d_idx]
                 best_tid = None
+                best_score = float("inf")
                 best_dist = float("inf")
 
                 for tid in candidate_tracks:
                     track = self._active_tracks[tid]
-                    if track.class_name != det.class_name:
+                    if self.prefix != "Waste" and track.class_name != det.class_name:
                         continue
                     dist = track.bbox.distance_to(det.bbox)
                     dy = det.bbox.center[1] - track.bbox.center[1]
-                    # Drop release or displacement: dist <= 160 px, downward or nearby (dy >= -30)
-                    if dist <= 160.0 and dy >= -30.0 and dist < best_dist:
+                    dt_gap = max(0.0, timestamp - track.last_timestamp)
+                    # Scale downward drop radius for sparse (~1.8 FPS) gaps where a thrown item falls further
+                    max_reconn_dist = 160.0 if dy < 0.0 else min(360.0, 160.0 + 140.0 * max(0.0, dt_gap - 0.5))
+                    # Prefer same-class match, but allow mid-air class flip on blurred falling waste
+                    class_penalty = 0.0 if track.class_name == det.class_name else 40.0
+                    score = dist + class_penalty
+                    if dist <= max_reconn_dist and dy >= -30.0 and score < best_score:
+                        best_score = score
                         best_dist = dist
                         best_tid = tid
 
@@ -129,7 +145,19 @@ class SingleCategoryTracker:
         for tid in unmatched_tracks:
             self._lost_frames[tid] = self._lost_frames.get(tid, 0) + 1
 
-        dead_ids = [tid for tid, lost in self._lost_frames.items() if lost > self.max_lost_frames]
+        if self.enable_trajectory_reconnection:
+            dead_ids = [
+                tid
+                for tid, lost in self._lost_frames.items()
+                if lost > self.max_lost_frames * 2
+                or (
+                    lost > 0
+                    and tid in self._active_tracks
+                    and (timestamp - self._active_tracks[tid].last_timestamp) > 2.5
+                )
+            ]
+        else:
+            dead_ids = [tid for tid, lost in self._lost_frames.items() if lost > self.max_lost_frames]
         for tid in dead_ids:
             self._active_tracks.pop(tid, None)
             self._lost_frames.pop(tid, None)
@@ -216,6 +244,7 @@ class MultiObjectTrackingService:
         low_thresh: float = 0.10,
         match_thresh: float = 0.70,
         track_buffer: int = 30,
+        waste_high_thresh: Optional[float] = None,
     ) -> None:
         self.person_tracker = SingleCategoryTracker(
             namespace_prefix="Person",
@@ -227,7 +256,7 @@ class MultiObjectTrackingService:
         )
         self.waste_tracker = SingleCategoryTracker(
             namespace_prefix="Waste",
-            high_thresh=high_thresh,
+            high_thresh=waste_high_thresh if waste_high_thresh is not None else high_thresh,
             low_thresh=low_thresh,
             match_thresh=match_thresh,
             max_lost_frames=track_buffer,

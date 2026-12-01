@@ -2,7 +2,10 @@
 
 system:
   device: "cpu"
-  num_threads: 4
+  num_threads: 2
+  performance_mode: "balanced"   # balanced | low_cpu | responsive
+  low_cpu_min_interval_seconds: 0.20
+  high_memory_warning_percent: 92.0
   log_level: "INFO"
 
 camera:
@@ -11,6 +14,8 @@ camera:
   height: 480
   fps: 30
   buffer_duration_seconds: 12.0  # Buffer holds 12s to comfortably cover 5s pre + 5s post
+  buffer_jpeg_quality: 85
+  buffer_max_bytes: 67108864     # 64 MiB hard cap for compressed rolling buffer
 
 models:
   waste:
@@ -18,6 +23,10 @@ models:
     confidence_threshold: 0.25
     image_size: 416
     expected_sha256: "9f2d19a7ce386c6dbb95a725e6197f7b6fb699cd601bbeca9407034396f2ad6a"
+    category_mapping:
+      organic: "organic"
+      recyclable: "recyclable"
+      residual: "residual"
   person:
     model_path: "models/person/person_detector.pt"
     confidence_threshold: 0.35

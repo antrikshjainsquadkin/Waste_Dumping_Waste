@@ -69,3 +69,4 @@ data/frames_*/
 data/evidence/*
 !data/evidence/.gitkeep
 validation/
+reports/

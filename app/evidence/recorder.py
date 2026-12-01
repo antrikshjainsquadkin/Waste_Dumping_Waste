@@ -86,42 +86,46 @@ class EvidenceRecorder:
         frames = self.frame_buffer.get_window(start_ts, end_ts)
         if not frames:
             logger.warning("No frames found in rolling buffer for event %s", event.event_id)
-            return
+            event.video_evidence_path = ""
+            note = "Video evidence unavailable: no frames in rolling buffer"
+            event.notes = f"{event.notes}; {note}" if event.notes else note
+        else:
+            # 1. Save video clip
+            video_filename = f"{event.event_id}_evidence.mp4"
+            video_path = self.evidence_dir / video_filename
+            h, w = frames[0][1].shape[:2]
 
-        # 1. Save video clip
-        video_filename = f"{event.event_id}_evidence.mp4"
-        video_path = self.evidence_dir / video_filename
-        h, w = frames[0][1].shape[:2]
-
-        try:
-            fourcc = cv2.VideoWriter_fourcc(*self.codec)
-            # Calculate actual playback FPS from frame timestamps to preserve real-world timing
-            if len(frames) > 1:
-                duration_sec = frames[-1][0] - frames[0][0]
-                if duration_sec > 0.5:
-                    actual_fps = max(1.0, min(30.0, float(len(frames) - 1) / duration_sec))
+            try:
+                fourcc = cv2.VideoWriter_fourcc(*self.codec)
+                # Calculate actual playback FPS from frame timestamps to preserve real-world timing
+                if len(frames) > 1:
+                    duration_sec = frames[-1][0] - frames[0][0]
+                    if duration_sec > 0.5:
+                        actual_fps = max(1.0, min(30.0, float(len(frames) - 1) / duration_sec))
+                    else:
+                        actual_fps = 10.0
                 else:
                     actual_fps = 10.0
-            else:
-                actual_fps = 10.0
 
-            writer = cv2.VideoWriter(str(video_path), fourcc, actual_fps, (w, h))
-            if writer.isOpened():
-                for _, frame, _ in frames:
-                    writer.write(frame)
-                writer.release()
-                event.video_evidence_path = str(video_path)
-                logger.info("Saved video evidence (%d frames, %.1f FPS) to %s", len(frames), actual_fps, video_path)
-            else:
-                logger.error("Failed to open VideoWriter for %s", video_path)
+                writer = cv2.VideoWriter(str(video_path), fourcc, actual_fps, (w, h))
+                if writer.isOpened():
+                    for _, frame, _ in frames:
+                        if frame.shape[1] != w or frame.shape[0] != h:
+                            frame = cv2.resize(frame, (w, h))
+                        writer.write(frame)
+                    writer.release()
+                    event.video_evidence_path = str(video_path)
+                    logger.info("Saved video evidence (%d frames, %.1f FPS) to %s", len(frames), actual_fps, video_path)
+                else:
+                    logger.error("Failed to open VideoWriter for %s", video_path)
+                    event.video_evidence_path = ""
+                    note = "Video evidence failed: VideoWriter could not be opened"
+                    event.notes = f"{event.notes}; {note}" if event.notes else note
+            except Exception as e:
+                logger.error("Error writing video evidence: %s", e)
                 event.video_evidence_path = ""
-                note = "Video evidence failed: VideoWriter could not be opened"
+                note = f"Video evidence error: {e}"
                 event.notes = f"{event.notes}; {note}" if event.notes else note
-        except Exception as e:
-            logger.error("Error writing video evidence: %s", e)
-            event.video_evidence_path = ""
-            note = f"Video evidence error: {e}"
-            event.notes = f"{event.notes}; {note}" if event.notes else note
 
         # 2. Save face snapshot if available
         if face_crop is not None and face_crop.size > 0:

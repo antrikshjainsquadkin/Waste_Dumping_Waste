@@ -23,3 +23,30 @@ zones:
       - [0.95, 0.55]
       - [0.95, 0.95]
       - [0.70, 0.95]
+
+camera_zones:
+  "WhatsApp Video 2026-11-26 at 16.29.38 (3).mp4":
+    visible_floor: true
+    zones:
+      open_ground_corridor:
+        zone_id: "open_ground_corridor"
+        zone_type: "ground"
+        calibrated: true
+        description: "Calibrated open floor corridor excluding glass wall and left shelf"
+        is_normalized: true
+        polygon:
+          - [0.20, 0.72]
+          - [1.00, 0.72]
+          - [1.00, 1.00]
+          - [0.20, 1.00]
+      left_shelf_surface:
+        zone_id: "left_shelf_surface"
+        zone_type: "raised_surface"
+        calibrated: true
+        description: "Raised artificial-grass shelf on left side"
+        is_normalized: true
+        polygon:
+          - [0.00, 0.65]
+          - [0.22, 0.65]
+          - [0.22, 1.00]
+          - [0.00, 1.00]

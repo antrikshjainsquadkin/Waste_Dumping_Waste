@@ -11,16 +11,11 @@ import logging
 import sys
 import time
 from pathlib import Path
-import cv2
 
 # Ensure project root is in sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-
-from app.coordination.coordinator import ApplicationCoordinator
-from app.ui.operator_menu import OperatorMenu
-from app.ui.event_overlay import EventStatusOverlay
 
 
 logging.basicConfig(
@@ -70,6 +65,17 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional maximum number of frames to process before exiting",
     )
+    parser.add_argument(
+        "--diagnostic",
+        action="store_true",
+        help="Enable bounded candidate-level live diagnostic trace in an isolated validation directory",
+    )
+    parser.add_argument(
+        "--diagnostic-dir",
+        type=str,
+        default=None,
+        help="Custom output directory for --diagnostic (defaults to validation/live_webcam_diag_<timestamp>)",
+    )
     return parser.parse_args()
 
 
@@ -78,12 +84,16 @@ def main() -> int:
 
     # Launch interactive operator menu when no explicit source is passed, or --menu requested
     if args.source is None or args.menu:
+        from app.ui.operator_menu import OperatorMenu
+
         menu = OperatorMenu(
             settings_path=args.config,
             zones_path=args.zones,
         )
         menu.run_menu_loop()
         return 0
+
+    from app.coordination.coordinator import ApplicationCoordinator
 
     print("=" * 75)
     print("      WASTE DETECTION & FACE RECOGNITION V2 ARCHITECTURE")
@@ -94,28 +104,55 @@ def main() -> int:
     print(f" Preview Window:    {'Disabled (Headless)' if args.no_preview else 'Enabled'}")
     print("=" * 75)
 
+    from app.capture.camera_service import SharedCameraService
+
     coordinator = ApplicationCoordinator(
         settings_path=args.config,
         zones_path=args.zones,
     )
 
+    if args.diagnostic or args.diagnostic_dir:
+        diag_path = Path(args.diagnostic_dir) if args.diagnostic_dir else (
+            PROJECT_ROOT / "validation" / f"live_webcam_diag_{time.strftime('%Y%m%d_%H%M%S')}"
+        )
+        coordinator.enable_diagnostics(diag_path)
+        print(f"[DIAGNOSTIC] Isolated output directory: {diag_path}")
+        print("[STATUS] WAITING_FOR_DETECTOR_READY")
+
+    is_live_source = not SharedCameraService.is_video_file_source(args.source)
+    coordinator.prefer_non_blocking_models = (is_live_source and (not args.no_preview) and args.max_frames is None)
     if not coordinator.initialize(source_override=args.source):
         logger.error("Failed to initialize coordinator. Exiting.")
         return 1
 
     last_log_time = time.time()
-    status_overlay = EventStatusOverlay(display_duration_seconds=12.0)
+    ready_announced = {"done": False}
+    cv2 = None
+    status_overlay = None
+    if not args.no_preview:
+        import cv2 as _cv2
+        from app.ui.event_overlay import EventStatusOverlay
+
+        cv2 = _cv2
+        status_overlay = EventStatusOverlay(display_duration_seconds=12.0)
 
     def frame_callback(frame, persons, waste, events):
         nonlocal last_log_time
+        if getattr(coordinator, "detectors_ready", True) and not ready_announced["done"]:
+            ready_announced["done"] = True
+            print("\n[STATUS] LIVE_DETECTION_READY — YOU MAY PERFORM THE THROW TEST\n")
+
         # Periodic console status log every 1.5 seconds
         if time.time() - last_log_time > 1.5:
             last_log_time = time.time()
             p_ids = [p.track_id for p in persons]
             w_ids = [w.track_id for w in waste]
+            tel = coordinator.get_telemetry() if hasattr(coordinator, "get_telemetry") else {}
             print(
                 f"[Frame {coordinator.frame_count:05d}] "
-                f"FPS: {coordinator.processing_fps:.1f} | "
+                f"FPS: {coordinator.processing_fps:.1f} (Cap: {tel.get('capture_fps', 0.0):.1f}) | "
+                f"RAM: {tel.get('app_ram_mb', 0.0):.0f}MB | "
+                f"Buf: {tel.get('buffer_memory_mb', 0.0):.1f}MB | "
                 f"People: {len(persons)} {p_ids} | "
                 f"Waste: {len(waste)} {w_ids} | "
                 f"Events: {coordinator.total_events} | "
@@ -147,6 +184,28 @@ def main() -> int:
 
             # 2. Draw dynamic event status overlay HUD
             status_overlay.draw(frame, new_events=events, tracked_persons=persons, tracked_waste=waste)
+            if not getattr(coordinator, "detectors_ready", True):
+                st = getattr(coordinator, "model_status", "MODELS_LOADING")
+                banner = f"{st} (Live Preview Active)" if st == "MODEL_WARMUP" else f"WAITING_FOR_DETECTOR_READY ({st})"
+                cv2.putText(
+                    frame,
+                    banner,
+                    (12, frame.shape[0] - 16),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (0, 255, 255),
+                    2,
+                )
+            elif args.diagnostic or args.diagnostic_dir:
+                cv2.putText(
+                    frame,
+                    "LIVE_DETECTION_READY (Diagnostic Active)",
+                    (12, frame.shape[0] - 16),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (0, 255, 0),
+                    2,
+                )
 
             cv2.imshow("Waste_dumping_v2 Live Monitor", frame)
             if cv2.waitKey(1) & 0xFF == ord("q"):
